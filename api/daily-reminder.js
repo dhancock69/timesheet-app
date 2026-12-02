@@ -3,13 +3,19 @@ const { createClient } = require("@supabase/supabase-js");
 const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
 // Accounts that never get reminder emails (shared/demo logins nobody fills in daily).
 const NO_REMINDER_EMAILS = ["demo@beardint.com"];
-// Triggered by two schedulers (see spec 5.10):
-//   1. PRIMARY: .github/workflows/daily-reminder.yml — GitHub Actions, scheduled for both
-//      CST and CDT and self-selecting by Chicago's current offset, so it fires at the same
-//      local time year-round (Mon-Thu ~1:15 PM, Fri ~10:15 AM) with no DST edits.
-//   2. BACKUP: vercel.json crons at fixed UTC times ~1-2 hours later. Normally a no-op,
-//      because the same-day dedup check below sees the primary already sent.
-// No time-of-day gate here: whichever trigger arrives first sends (once per day).
+// Triggered by the two Vercel crons in vercel.json (Mon-Thu and Fri, fixed UTC times).
+// SEND WINDOW (added 2026-12-02): a non-dry-run call only sends if Chicago local time is
+// inside the window for that weekday. Any trigger that arrives late (e.g. the GitHub
+// Actions scheduler, which ran 6-20 hours late and sent reminders at 2:56 AM / 9:35 AM)
+// becomes a harmless no-op instead of emailing at the wrong time. Windows are wide
+// enough to cover both CST and CDT for the fixed-UTC Vercel crons.
+const SEND_WINDOWS = {
+  Monday:    [12 * 60 + 30, 16 * 60],   // 12:30 PM - 4:00 PM
+  Tuesday:   [12 * 60 + 30, 16 * 60],
+  Wednesday: [12 * 60 + 30, 16 * 60],
+  Thursday:  [12 * 60 + 30, 16 * 60],
+  Friday:    [9 * 60 + 30, 13 * 60],    // 9:30 AM - 1:00 PM
+};
 
 function chicagoNow() {
   const parts = new Intl.DateTimeFormat("en-US", {
@@ -53,6 +59,11 @@ module.exports = async function handler(req, res) {
   if (!dryRun) {
     if (!WEEKDAYS.includes(weekday)) {
       return res.status(200).json({ skipped: "weekend", weekday });
+    }
+    const mins = hour * 60 + minute;
+    const [winStart, winEnd] = SEND_WINDOWS[weekday];
+    if (mins < winStart || mins > winEnd) {
+      return res.status(200).json({ skipped: "outside send window", weekday, localTime: `${hour}:${String(minute).padStart(2, "0")}` });
     }
   }
 
