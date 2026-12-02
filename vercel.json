@@ -5,11 +5,11 @@
   "crons": [
     {
       "path": "/api/daily-reminder",
-      "schedule": "50 18 * * 1-4"
+      "schedule": "50 19 * * 1-4"
     },
     {
       "path": "/api/daily-reminder",
-      "schedule": "50 15 * * 5"
+      "schedule": "50 16 * * 5"
     }
   ]
 }

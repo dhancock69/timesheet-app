@@ -3,7 +3,10 @@ const { createClient } = require("@supabase/supabase-js");
 const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
 // Accounts that never get reminder emails (shared/demo logins nobody fills in daily).
 const NO_REMINDER_EMAILS = ["demo@beardint.com"];
-// Triggered by the two Vercel crons in vercel.json (Mon-Thu and Fri, fixed UTC times).
+// PRIMARY trigger: cron-job.org (free, runs on America/Chicago time so DST is automatic),
+// Mon-Thu 1:28 PM and Fri 10:28 AM, calling this endpoint with the CRON_SECRET bearer header.
+// BACKUP: the two Vercel crons in vercel.json (fixed UTC, ~1 hour later) — a no-op via the
+// same-day dedup below whenever cron-job.org already sent.
 // SEND WINDOW (added 2026-12-02): a non-dry-run call only sends if Chicago local time is
 // inside the window for that weekday. Any trigger that arrives late (e.g. the GitHub
 // Actions scheduler, which ran 6-20 hours late and sent reminders at 2:56 AM / 9:35 AM)
