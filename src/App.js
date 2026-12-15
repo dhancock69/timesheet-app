@@ -297,6 +297,73 @@ function LoginScreen({onLogin}) {
   );
 }
 
+// ── Calendar Feed Modal (added 2026-12-15) ───────────────────────────────────────
+// Each user gets a private subscription link (calendar_feed_tokens) served by
+// api/pto-calendar.js: their approved time off (managers also see the team's).
+function CalendarFeedModal({profile,onClose}) {
+  const [token,setToken]=useState("");
+  const [loading,setLoading]=useState(true);
+  const [error,setError]=useState("");
+  const [copied,setCopied]=useState(false);
+
+  const loadOrCreate=async()=>{
+    setLoading(true); setError("");
+    const {data,error:e}=await supabase.from("calendar_feed_tokens").select("token").eq("user_id",profile.id).maybeSingle();
+    if(e){setError(e.message);setLoading(false);return;}
+    if(data?.token){setToken(data.token);setLoading(false);return;}
+    const {data:created,error:e2}=await supabase.from("calendar_feed_tokens").insert({user_id:profile.id}).select("token").single();
+    if(e2){setError(e2.message);setLoading(false);return;}
+    setToken(created.token); setLoading(false);
+  };
+  useEffect(()=>{ loadOrCreate(); },[]);
+
+  const resetLink=async()=>{
+    setLoading(true); setError(""); setCopied(false);
+    const {error:e}=await supabase.from("calendar_feed_tokens").delete().eq("user_id",profile.id);
+    if(e){setError(e.message);setLoading(false);return;}
+    await loadOrCreate();
+  };
+
+  const link=token?`${window.location.origin}/api/pto-calendar?token=${token}`:"";
+  const copy=async()=>{
+    try{ await navigator.clipboard.writeText(link); setCopied(true); }
+    catch{ setError("Couldn't copy automatically. Select the link and press Ctrl+C."); }
+  };
+
+  return(
+    <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,.75)",zIndex:200,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <Card style={{padding:28,width:"100%",maxWidth:520}}>
+        <h3 style={{margin:"0 0 8px",color:C.text,fontSize:16,fontWeight:800}}>📆 Time Off on Your Calendar</h3>
+        <p style={{margin:"0 0 16px",color:C.muted,fontSize:13,lineHeight:1.5}}>
+          {profile.is_manager
+            ?"Your private link shows your approved time off and your team's approved time off."
+            :"Your private link shows your approved time off."} Subscribe once in Outlook and approved requests appear automatically.
+        </p>
+        {error&&<div style={{background:C.redDim,color:C.red,borderRadius:8,padding:"10px 14px",fontSize:13,marginBottom:14}}>{error}</div>}
+        {loading?<div style={{color:C.muted,fontSize:13,marginBottom:14}}>Loading your link…</div>:link&&(
+          <div style={{display:"flex",gap:8,marginBottom:16}}>
+            <input readOnly value={link} onFocus={e=>e.target.select()} style={{flex:1,background:"#0f0f0f",border:`1px solid ${C.border}`,borderRadius:8,color:C.text,padding:"8px 10px",fontSize:12,fontFamily:"inherit"}}/>
+            <Btn small onClick={copy}>{copied?"✓ Copied":"Copy"}</Btn>
+          </div>
+        )}
+        <div style={{color:C.text,fontSize:13,fontWeight:700,marginBottom:6}}>Add it to Outlook</div>
+        <ol style={{margin:"0 0 12px",paddingLeft:20,color:C.muted,fontSize:13,lineHeight:1.7}}>
+          <li><b>New Outlook / Outlook on the web:</b> Calendar → Add calendar → Subscribe from web → paste the link → Import.</li>
+          <li><b>Classic Outlook:</b> Calendar → Add Calendar → From Internet → paste the link → OK.</li>
+        </ol>
+        <p style={{margin:"0 0 18px",color:C.muted,fontSize:12,lineHeight:1.5}}>
+          Outlook refreshes subscribed calendars on its own schedule, so a new approval can take a few hours to appear.
+          Keep this link private. Anyone with it can see the time off it shows. If it gets shared, use Reset Link and subscribe again.
+        </p>
+        <div style={{display:"flex",justifyContent:"space-between",gap:8}}>
+          <Btn variant="ghost" small onClick={resetLink} disabled={loading}>Reset Link</Btn>
+          <Btn variant="ghost" small onClick={onClose}>Close</Btn>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
 // ── Time Off Request Modal ─────────────────────────────────────────────────────────
 function PTOModal({profile,onClose,onSubmit}) {
   const [type,setType]=useState("PTO");
@@ -365,6 +432,7 @@ function EmployeeView({profile,projects,settings}) {
   const [timesheetId,setTimesheetId]=useState(null);
   const [rejectionNote,setRejectionNote]=useState("");
   const [showPTO,setShowPTO]=useState(false);
+  const [showCal,setShowCal]=useState(false);
   const [myPTO,setMyPTO]=useState([]);
   const [showReminderPanel,setShowReminderPanel]=useState(false);
   const [extraReminder,setExtraReminder]=useState("");
@@ -547,6 +615,7 @@ function EmployeeView({profile,projects,settings}) {
   return(
     <div style={{maxWidth:780,margin:"0 auto",position:"relative",zIndex:1}}>
       {showPTO&&<PTOModal profile={profile} onClose={()=>setShowPTO(false)} onSubmit={loadMyPTO}/>}
+      {showCal&&<CalendarFeedModal profile={profile} onClose={()=>setShowCal(false)}/>}
 
       <div style={{position:"sticky",top:113,zIndex:40,background:"rgba(6,4,4,0.22)",padding:"10px 16px",borderRadius:10,border:`1px solid ${C.border}`,marginBottom:20}}>
         {/* Row 1: Name + hours summary + status */}
@@ -576,6 +645,7 @@ function EmployeeView({profile,projects,settings}) {
         {/* Row 2: Action buttons */}
         <div style={{display:"flex",alignItems:"center",justifyContent:"center",gap:8,flexWrap:"wrap",borderTop:`1px solid ${C.border}`,paddingTop:8}}>
           <Btn variant="ghost" small onClick={()=>setShowPTO(true)}>📅 Request Time Off</Btn>
+          <Btn variant="ghost" small onClick={()=>setShowCal(true)}>📆 Calendar Link</Btn>
           <Btn variant="ghost" small onClick={()=>setShowReminderPanel(r=>!r)}>🔔 Reminders</Btn>
           {!submitted&&<>
             <Btn variant="primary" small onClick={()=>handleSave(true)} disabled={grandTotal===0||saving}>Submit ✓</Btn>
@@ -713,6 +783,9 @@ function ManagerView({employees,projects,settings}) {
   const [ptoRequests,setPtoRequests]=useState([]);
   const [ptoUpcoming,setPtoUpcoming]=useState([]);
   const [status,setStatus]=useState("");
+  const [ptoMsg,setPtoMsg]=useState("");
+  const [denyId,setDenyId]=useState(null);
+  const [denyNote,setDenyNote]=useState("");
   const [rejectNote,setRejectNote]=useState("");
   const [showReject,setShowReject]=useState(null);
   const [timesheets,setTimesheets]=useState([]);
@@ -761,9 +834,29 @@ function ManagerView({employees,projects,settings}) {
     loadData();
   };
 
-  const handlePTO=async(id,approved)=>{
-    await supabase.from("pto_requests").update({status:approved?"approved":"rejected",reviewed_at:new Date().toISOString()}).eq("id",id);
+  // Approve/deny, then email the employee (api/pto-decision-email.js, added 2026-12-15).
+  // The status save is what counts; an email failure is reported but doesn't undo it.
+  const handlePTO=async(id,approved,note="")=>{
+    const {error}=await supabase.from("pto_requests").update({status:approved?"approved":"rejected",reviewed_at:new Date().toISOString()}).eq("id",id);
+    if(error){setPtoMsg(`⚠ Could not save: ${error.message}`);return;}
+    setDenyId(null); setDenyNote("");
+    setPtoMsg(approved?"✓ Approved. Emailing employee…":"Denied. Emailing employee…");
     loadData();
+    try{
+      const{data:{session}}=await supabase.auth.getSession();
+      const r=await fetch("/api/pto-decision-email",{
+        method:"POST",
+        headers:{Authorization:`Bearer ${session?.access_token}`,"Content-Type":"application/json"},
+        body:JSON.stringify({requestId:id,note}),
+      });
+      const result=await r.json().catch(()=>({}));
+      const verb=approved?"✓ Approved":"Denied";
+      setPtoMsg(r.ok&&result.ok?`${verb}. Email sent to ${result.to}.`
+        :result.skipped?`${verb}. No email sent (${result.skipped}).`
+        :`${verb}, but the email failed (${result.error||r.status}). Let the employee know directly.`);
+    }catch(e){
+      setPtoMsg(`${approved?"✓ Approved":"Denied"}, but the email failed (${e.message}). Let the employee know directly.`);
+    }
   };
 
   const exportTimesheets=async()=>{
@@ -903,6 +996,8 @@ function ManagerView({employees,projects,settings}) {
         </div>
       </div>
 
+      {ptoMsg&&<div style={{marginBottom:16,padding:"12px 16px",borderRadius:8,background:ptoMsg.includes("failed")||ptoMsg.startsWith("⚠")?C.redDim:C.greenDim,color:ptoMsg.includes("failed")||ptoMsg.startsWith("⚠")?C.red:C.green,fontSize:13}}>{ptoMsg}</div>}
+
       {/* PTO Requests */}
       {ptoRequests.length>0&&(
         <Card solid style={{padding:20,marginBottom:24}}>
@@ -915,10 +1010,18 @@ function ManagerView({employees,projects,settings}) {
                 <span style={{color:C.muted,marginLeft:10,fontSize:13}}>{req.start_date} → {req.end_date}</span>
                 {req.reason&&<span style={{color:C.muted,marginLeft:8,fontSize:12}}>· {req.reason}</span>}
               </div>
-              <div style={{display:"flex",gap:8}}>
-                <Btn variant="green" small onClick={()=>handlePTO(req.id,true)}>✓ Approve</Btn>
-                <Btn variant="danger" small onClick={()=>handlePTO(req.id,false)}>✕ Deny</Btn>
-              </div>
+              {denyId===req.id?(
+                <div style={{display:"flex",gap:8,alignItems:"center",flex:"1 1 100%"}}>
+                  <Input value={denyNote} onChange={setDenyNote} placeholder="Optional note to the employee (included in the email)" style={{flex:1}}/>
+                  <Btn variant="danger" small onClick={()=>handlePTO(req.id,false,denyNote)}>Confirm Deny</Btn>
+                  <Btn variant="ghost" small onClick={()=>{setDenyId(null);setDenyNote("");}}>Cancel</Btn>
+                </div>
+              ):(
+                <div style={{display:"flex",gap:8}}>
+                  <Btn variant="green" small onClick={()=>handlePTO(req.id,true)}>✓ Approve</Btn>
+                  <Btn variant="danger" small onClick={()=>{setDenyId(req.id);setDenyNote("");}}>✕ Deny</Btn>
+                </div>
+              )}
             </div>
           ))}
         </Card>

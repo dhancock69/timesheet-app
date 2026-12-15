@@ -251,6 +251,20 @@ Created after the October 30, 2026 Supabase Data API grant change took effect fo
 
 ---
 
+### 5.12 Table: `calendar_feed_tokens`
+
+One private calendar-subscription token per user (added 2026-12-15). Served by `api/pto-calendar.js` (see 8.4a). A user's row is created the first time they open **📆 Calendar Link**; **Reset Link** deletes and recreates it, which revokes the old link.
+
+| Column | Type | Notes |
+|---|---|---|
+| `user_id` | uuid (PK, FK) | References `profiles.id`, `on delete cascade` |
+| `token` | uuid | Unique, `default gen_random_uuid()` — the only credential in the feed URL |
+| `created_at` | timestamptz | Default `now()` |
+
+Kept out of `profiles` on purpose: every logged-in user can currently read the whole `profiles` table (see 6.1 note), which would expose everyone's link.
+
+---
+
 ## 6.0 Row Level Security (RLS) Policies
 
 RLS is enabled on all tables. The following policies are required:
@@ -333,6 +347,31 @@ alter table public.daily_reports
 ```
 
 **Status: applied 2026-10-16** (run by Daniel in the SQL editor — "Success. No rows returned"), so auto-save is on the upsert path. Until they existed, `writeRows()` got Postgres error `42P10` and falls back to the old delete-then-insert path, so the app works either way — the constraints just remove the data-loss risk. If an `alter` fails with a duplicate-key error, duplicate rows already exist and must be cleaned up first.
+
+---
+
+### 6.9 `calendar_feed_tokens` (2026-12-15)
+
+| Policy | Operation | Rule |
+|---|---|---|
+| Users manage their own calendar link | ALL | `user_id = auth.uid()` (USING and WITH CHECK) |
+
+Grants per 6.6: `select, insert, update, delete` to `authenticated` and `service_role`; no `anon`. The feed endpoint reads it with the service role key.
+
+```sql
+create table public.calendar_feed_tokens (
+  user_id uuid primary key references public.profiles(id) on delete cascade,
+  token uuid not null unique default gen_random_uuid(),
+  created_at timestamptz not null default now()
+);
+alter table public.calendar_feed_tokens enable row level security;
+grant select, insert, update, delete on public.calendar_feed_tokens to authenticated;
+grant select, insert, update, delete on public.calendar_feed_tokens to service_role;
+create policy "Users manage their own calendar link" on public.calendar_feed_tokens
+  for all to authenticated
+  using (user_id = auth.uid())
+  with check (user_id = auth.uid());
+```
 
 ---
 
@@ -439,6 +478,27 @@ Props: `{ profile, projects, settings }`
 Props: `{ profile, onClose, onSubmit }`
 
 **Restored 2026-12-15** (had been removed 2026-10-16). Employees submit a time-off request (type, start/end date, optional hours and reason) into `pto_requests` with status `pending`. The employee's "My Time Off Requests" card shows only requests whose end date is today or later, so old requests (including rejected ones) drop off automatically. PTO hours are still entered on the timesheet against the PTO charge code; balances live in isolved.
+
+---
+
+### 8.4a `CalendarFeedModal` (📆 Calendar Link) + `api/pto-calendar.js`
+
+Props: `{ profile, onClose }`. Opened from the **📆 Calendar Link** button next to **📅 Request Time Off** on the employee timesheet.
+
+- Loads (or creates) the user's row in `calendar_feed_tokens` and shows their private link: `{origin}/api/pto-calendar?token=<token>`, with Copy, Reset Link, and Outlook subscribe steps (new Outlook / web: Add calendar → Subscribe from web; classic: Add Calendar → From Internet).
+- `api/pto-calendar.js` (GET, no login — the token is the credential) returns an iCalendar feed of `pto_requests` with `status='approved'` and `end_date` within the last 180 days or later. Employee token → own requests only. Manager token (`profiles.is_manager`) → own plus everyone's.
+- Events are all-day (`DTEND` = day after `end_date`), UID `pto-<id>@beardone-timesheet`, so edits and removals update in place on refresh. Own time off shows as Out of Office; other people's time off on the manager feed shows as Free so it doesn't block the manager's calendar.
+- Uses existing env vars `REACT_APP_SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` (already set for `api/daily-reminder.js`).
+- Outlook controls the refresh interval for subscribed calendars (typically several hours); `REFRESH-INTERVAL`/`X-PUBLISHED-TTL` request 1 hour but are only hints.
+
+---
+
+### 8.4b Time-off decision emails (`api/pto-decision-email.js`, 2026-12-15)
+
+- Manager Review → **Pending Time Off Requests**: **✓ Approve** saves the status, then emails the employee. **✕ Deny** first opens an optional note box (**Confirm Deny** / **Cancel**); the note is included in the email only (not stored).
+- `POST /api/pto-decision-email` `{ requestId, note? }` with the manager's session bearer token; requires `profiles.is_manager`. The email follows the request's saved status (`approved` / `rejected`); a still-`pending` request returns 409. Recipient email is looked up server-side from `profiles`.
+- Approved email: dates, hours, reminder to log hours against the PTO charge code, and the employee's private calendar link with Outlook subscribe steps (creates their `calendar_feed_tokens` row if missing). Denied email: dates and the optional note.
+- Sent through Resend with the existing `RESEND_API_KEY` / `REMINDER_FROM_EMAIL`. A failed email doesn't undo the decision; the result shows in a status bar above the requests list.
 
 ---
 
@@ -726,6 +786,9 @@ A shared demonstration account is maintained for upper management presentations 
 - **Demo account excluded from reminders (2026-11-24):** the first GitHub Actions dry run showed `demo@beardint.com` on the reminder list; per Daniel it's now skipped via `NO_REMINDER_EMAILS` in `api/daily-reminder.js`. Also that day: Claude Code rotated `CRON_SECRET` (new value set in Vercel Production + Preview and as the GitHub Actions secret, production redeployed) because the old value was a Vercel Sensitive var that couldn't be read back, and the workflow's first scheduled run had failed with a 401. GitHub CLI (`gh`) is now installed and signed in on Daniel's laptop, so Claude Code can push and manage the repo directly.
 - **Reminder schedule fixed after GitHub delays (2026-12-02):** Daniel got the "haven't logged hours" email at 9:35 AM. Cause: the GitHub Actions schedule (2026-11-20) ran 6–20 hours late every day, and runs that slipped past midnight sent the next day's reminder at odd hours (2:56 AM Tue 12/1, 9:35 AM Wed 12/2). Fix: removed the GitHub schedule (kept as a manual test button), moved the Vercel crons back to primary at `50 18 * * 1-4` / `50 15 * * 5`, and added a Chicago-local send window to the endpoint so a late trigger can never email outside Mon–Thu 12:30–4 PM / Fri 9:30 AM–1 PM. DST-proof scheduler choice (Vercel Pro vs cron-job.org) still pending — see 5.10.
 - **cron-job.org chosen as the reminder scheduler (2026-12-02):** free, timezone-aware (America/Chicago), minute-accurate. Vercel crons moved to backup (`50 19 * * 1-4`, `50 16 * * 5`). Setup: Daniel creates the free account + API key; Claude Code rotates `CRON_SECRET` (Vercel + GitHub secret + redeploy) and creates the two jobs via the cron-job.org API with the new secret in the Authorization header. See 5.10.
+- **Time-off decision emails (2026-12-15):** approving or denying a request now emails the employee (`api/pto-decision-email.js`). Approved emails include their private calendar link; Deny takes an optional note. Tested against mock data (approved/denied content, pending 409, no-email skip, non-manager 403, no session 401); app build clean. See 8.4b.
+- **Approved time off on Outlook calendars (2026-12-15):** new **📆 Calendar Link** button on the employee timesheet gives each user a private calendar-subscription link (`api/pto-calendar.js`, table `calendar_feed_tokens`). Employees see their own approved time off; managers see their own plus the team's. Replaces the moot `feature/pto-calendar-invites` branch idea with a subscribe-once feed. Requires the 6.9 SQL to be run in Supabase. Feed verified against mock data (manager vs employee scoping, pending excluded, bad and unknown tokens 404); app build clean (`CI=true react-scripts build`). See 5.12, 6.9, 8.4a.
+
 ### 16.2 Known Outstanding
 - **Multi-employee CC path not live-tested end-to-end** — the single-employee CC send was verified live; the multi-employee case rests on the structural guarantee that the CC'd buffer is identical to the already-verified Storage-archive buffer, not a second live send to real employee addresses (deliberately avoided during testing). Worth a real check next time multiple employees' exports are run for real.
 - **Confirmed on Vercel Hobby plan (2026-09-11)** — 2 cron jobs max, once-daily each. As of 2026-11-20 those two crons are only the backup; the primary reminder trigger is the GitHub Actions workflow (5.10), which handles DST automatically.
