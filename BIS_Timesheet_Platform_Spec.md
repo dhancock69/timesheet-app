@@ -493,6 +493,15 @@ Props: `{ profile, onClose }`. Opened from the **📆 Calendar Link** button nex
 
 ---
 
+### 8.4b Time-off decision emails (`api/pto-decision-email.js`, 2026-12-15)
+
+- Manager Review → **Pending Time Off Requests**: **✓ Approve** saves the status, then emails the employee. **✕ Deny** first opens an optional note box (**Confirm Deny** / **Cancel**); the note is included in the email only (not stored).
+- `POST /api/pto-decision-email` `{ requestId, note? }` with the manager's session bearer token; requires `profiles.is_manager`. The email follows the request's saved status (`approved` / `rejected`); a still-`pending` request returns 409. Recipient email is looked up server-side from `profiles`.
+- Approved email: dates, hours, reminder to log hours against the PTO charge code, and the employee's private calendar link with Outlook subscribe steps (creates their `calendar_feed_tokens` row if missing). Denied email: dates and the optional note.
+- Sent through Resend with the existing `RESEND_API_KEY` / `REMINDER_FROM_EMAIL`. A failed email doesn't undo the decision; the result shows in a status bar above the requests list.
+
+---
+
 ### 8.5 `ManagerView`
 
 Props: `{ employees, projects, settings }`
@@ -777,6 +786,7 @@ A shared demonstration account is maintained for upper management presentations 
 - **Demo account excluded from reminders (2026-11-24):** the first GitHub Actions dry run showed `demo@beardint.com` on the reminder list; per Daniel it's now skipped via `NO_REMINDER_EMAILS` in `api/daily-reminder.js`. Also that day: Claude Code rotated `CRON_SECRET` (new value set in Vercel Production + Preview and as the GitHub Actions secret, production redeployed) because the old value was a Vercel Sensitive var that couldn't be read back, and the workflow's first scheduled run had failed with a 401. GitHub CLI (`gh`) is now installed and signed in on Daniel's laptop, so Claude Code can push and manage the repo directly.
 - **Reminder schedule fixed after GitHub delays (2026-12-02):** Daniel got the "haven't logged hours" email at 9:35 AM. Cause: the GitHub Actions schedule (2026-11-20) ran 6–20 hours late every day, and runs that slipped past midnight sent the next day's reminder at odd hours (2:56 AM Tue 12/1, 9:35 AM Wed 12/2). Fix: removed the GitHub schedule (kept as a manual test button), moved the Vercel crons back to primary at `50 18 * * 1-4` / `50 15 * * 5`, and added a Chicago-local send window to the endpoint so a late trigger can never email outside Mon–Thu 12:30–4 PM / Fri 9:30 AM–1 PM. DST-proof scheduler choice (Vercel Pro vs cron-job.org) still pending — see 5.10.
 - **cron-job.org chosen as the reminder scheduler (2026-12-02):** free, timezone-aware (America/Chicago), minute-accurate. Vercel crons moved to backup (`50 19 * * 1-4`, `50 16 * * 5`). Setup: Daniel creates the free account + API key; Claude Code rotates `CRON_SECRET` (Vercel + GitHub secret + redeploy) and creates the two jobs via the cron-job.org API with the new secret in the Authorization header. See 5.10.
+- **Time-off decision emails (2026-12-15):** approving or denying a request now emails the employee (`api/pto-decision-email.js`). Approved emails include their private calendar link; Deny takes an optional note. Tested against mock data (approved/denied content, pending 409, no-email skip, non-manager 403, no session 401); app build clean. See 8.4b.
 - **Approved time off on Outlook calendars (2026-12-15):** new **📆 Calendar Link** button on the employee timesheet gives each user a private calendar-subscription link (`api/pto-calendar.js`, table `calendar_feed_tokens`). Employees see their own approved time off; managers see their own plus the team's. Replaces the moot `feature/pto-calendar-invites` branch idea with a subscribe-once feed. Requires the 6.9 SQL to be run in Supabase. Feed verified against mock data (manager vs employee scoping, pending excluded, bad and unknown tokens 404); app build clean (`CI=true react-scripts build`). See 5.12, 6.9, 8.4a.
 
 ### 16.2 Known Outstanding
