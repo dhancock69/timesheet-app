@@ -783,6 +783,9 @@ function ManagerView({employees,projects,settings}) {
   const [ptoRequests,setPtoRequests]=useState([]);
   const [ptoUpcoming,setPtoUpcoming]=useState([]);
   const [status,setStatus]=useState("");
+  const [ptoMsg,setPtoMsg]=useState("");
+  const [denyId,setDenyId]=useState(null);
+  const [denyNote,setDenyNote]=useState("");
   const [rejectNote,setRejectNote]=useState("");
   const [showReject,setShowReject]=useState(null);
   const [timesheets,setTimesheets]=useState([]);
@@ -831,9 +834,29 @@ function ManagerView({employees,projects,settings}) {
     loadData();
   };
 
-  const handlePTO=async(id,approved)=>{
-    await supabase.from("pto_requests").update({status:approved?"approved":"rejected",reviewed_at:new Date().toISOString()}).eq("id",id);
+  // Approve/deny, then email the employee (api/pto-decision-email.js, added 2026-12-15).
+  // The status save is what counts; an email failure is reported but doesn't undo it.
+  const handlePTO=async(id,approved,note="")=>{
+    const {error}=await supabase.from("pto_requests").update({status:approved?"approved":"rejected",reviewed_at:new Date().toISOString()}).eq("id",id);
+    if(error){setPtoMsg(`⚠ Could not save: ${error.message}`);return;}
+    setDenyId(null); setDenyNote("");
+    setPtoMsg(approved?"✓ Approved. Emailing employee…":"Denied. Emailing employee…");
     loadData();
+    try{
+      const{data:{session}}=await supabase.auth.getSession();
+      const r=await fetch("/api/pto-decision-email",{
+        method:"POST",
+        headers:{Authorization:`Bearer ${session?.access_token}`,"Content-Type":"application/json"},
+        body:JSON.stringify({requestId:id,note}),
+      });
+      const result=await r.json().catch(()=>({}));
+      const verb=approved?"✓ Approved":"Denied";
+      setPtoMsg(r.ok&&result.ok?`${verb}. Email sent to ${result.to}.`
+        :result.skipped?`${verb}. No email sent (${result.skipped}).`
+        :`${verb}, but the email failed (${result.error||r.status}). Let the employee know directly.`);
+    }catch(e){
+      setPtoMsg(`${approved?"✓ Approved":"Denied"}, but the email failed (${e.message}). Let the employee know directly.`);
+    }
   };
 
   const exportTimesheets=async()=>{
@@ -973,6 +996,8 @@ function ManagerView({employees,projects,settings}) {
         </div>
       </div>
 
+      {ptoMsg&&<div style={{marginBottom:16,padding:"12px 16px",borderRadius:8,background:ptoMsg.includes("failed")||ptoMsg.startsWith("⚠")?C.redDim:C.greenDim,color:ptoMsg.includes("failed")||ptoMsg.startsWith("⚠")?C.red:C.green,fontSize:13}}>{ptoMsg}</div>}
+
       {/* PTO Requests */}
       {ptoRequests.length>0&&(
         <Card solid style={{padding:20,marginBottom:24}}>
@@ -985,10 +1010,18 @@ function ManagerView({employees,projects,settings}) {
                 <span style={{color:C.muted,marginLeft:10,fontSize:13}}>{req.start_date} → {req.end_date}</span>
                 {req.reason&&<span style={{color:C.muted,marginLeft:8,fontSize:12}}>· {req.reason}</span>}
               </div>
-              <div style={{display:"flex",gap:8}}>
-                <Btn variant="green" small onClick={()=>handlePTO(req.id,true)}>✓ Approve</Btn>
-                <Btn variant="danger" small onClick={()=>handlePTO(req.id,false)}>✕ Deny</Btn>
-              </div>
+              {denyId===req.id?(
+                <div style={{display:"flex",gap:8,alignItems:"center",flex:"1 1 100%"}}>
+                  <Input value={denyNote} onChange={setDenyNote} placeholder="Optional note to the employee (included in the email)" style={{flex:1}}/>
+                  <Btn variant="danger" small onClick={()=>handlePTO(req.id,false,denyNote)}>Confirm Deny</Btn>
+                  <Btn variant="ghost" small onClick={()=>{setDenyId(null);setDenyNote("");}}>Cancel</Btn>
+                </div>
+              ):(
+                <div style={{display:"flex",gap:8}}>
+                  <Btn variant="green" small onClick={()=>handlePTO(req.id,true)}>✓ Approve</Btn>
+                  <Btn variant="danger" small onClick={()=>{setDenyId(req.id);setDenyNote("");}}>✕ Deny</Btn>
+                </div>
+              )}
             </div>
           ))}
         </Card>
