@@ -128,6 +128,7 @@ module.exports = async function handler(req, res) {
   const managerNote = String(note || "").trim().slice(0, 500);
   const hoursText = pto.hours ? ` (${pto.hours} hrs)` : "";
   const organizer = fromAddress(process.env.REMINDER_FROM_EMAIL);
+  const oooTitle = `${emp.name} - OOO (${shortDates})`;
 
   const lines = approved
     ? [
@@ -152,12 +153,13 @@ module.exports = async function handler(req, res) {
 
   const employeeResult = await sendEmail({
     to: emp.email,
-    subject: `Time Off ${approved ? "Approved" : "Not Approved"}: ${dates}`,
+    // Outlook uses the email subject as the event title, so approvals use "<Name> - OOO (dates)".
+    subject: approved ? oooTitle : `Time Off Not Approved: ${dates}`,
     text: lines.join("\n"),
     ics: approved
       ? buildInvite({
           uid: `pto-${pto.id}@beardone`,
-          summary: `${emp.name} - OOO (${shortDates})`,
+          summary: oooTitle,
           description: `Approved ${type}${hoursText}.`,
           start: pto.start_date, end: pto.end_date,
           attendee: emp.email, attendeeName: emp.name, organizer, busy: "OOF",
@@ -171,7 +173,7 @@ module.exports = async function handler(req, res) {
   if (approved && mgrEmail && mgrEmail.toLowerCase() !== emp.email.toLowerCase()) {
     managerResult = await sendEmail({
       to: mgrEmail,
-      subject: `Team Time Off: ${emp.name} - ${dates}`,
+      subject: oooTitle,
       text: [
         `${emp.name}'s ${type} for ${dates}${hoursText} is approved.`,
         "",
@@ -181,7 +183,7 @@ module.exports = async function handler(req, res) {
       ].join("\n"),
       ics: buildInvite({
         uid: `pto-${pto.id}-mgr@beardone`,
-        summary: `${emp.name} - OOO (${shortDates})`,
+        summary: oooTitle,
         description: `${emp.name} - approved ${type}${hoursText}.`,
         start: pto.start_date, end: pto.end_date,
         attendee: mgrEmail, attendeeName: requester.name, organizer, busy: "FREE",
