@@ -159,7 +159,7 @@ One record per day per timesheet. Stores location, notes, and daily report text.
 
 ### 5.7 Table: `pto_requests`
 
-Employee PTO requests reviewed by managers. **No longer used by the app UI as of 2026-10-16** — PTO is requested, approved and tracked in isolved, so all PTO screens were removed (see 16.1). The table and its rows were deliberately kept (nothing deleted) for the historical record; the only remaining reader is `api/daily-reminder.js`, which still skips anyone with an approved request covering today (harmless — no new requests can be created).
+Employee time-off requests reviewed by managers. **Back in use as of 2026-12-15** (removed 2026-10-16, restored — see 16.1). The app handles *requests* (so managers know who will be out); PTO *balances/accruals* still live in isolved and are not tracked in the app. `api/daily-reminder.js` skips anyone with an approved request covering today.
 
 | Column | Type | Notes |
 |---|---|---|
@@ -434,11 +434,11 @@ Props: `{ profile, projects, settings }`
 
 ---
 
-### 8.4 `PTOModal` (removed)
+### 8.4 `PTOModal` (Request Time Off)
 
 Props: `{ profile, onClose, onSubmit }`
 
-**Removed 2026-10-16.** Previously let employees submit PTO requests into `pto_requests`. PTO now lives in isolved; employees log PTO days on their timesheet against the PTO charge code (a regular project in Admin → Projects, assigned per employee).
+**Restored 2026-12-15** (had been removed 2026-10-16). Employees submit a time-off request (type, start/end date, optional hours and reason) into `pto_requests` with status `pending`. The employee's "My Time Off Requests" card shows only requests whose end date is today or later, so old requests (including rejected ones) drop off automatically. PTO hours are still entered on the timesheet against the PTO charge code; balances live in isolved.
 
 ---
 
@@ -718,6 +718,8 @@ A shared demonstration account is maintained for upper management presentations 
 - **Auto-save replaced the Save Draft button (2026-10-16):** Daniel asked for auto-save instead of the manual button. `EmployeeView` now saves ~1.5 s after the last edit, on week change, on tab hide/close, and when leaving the view, with a Saving… / ✓ All changes saved / ⚠ Not saved — retrying header badge. The save path was rewritten from delete-then-insert to upsert-in-place (`writeRows()`), because auto-save runs the save dozens of times a day and a connection drop between the delete and insert would have wiped the week. Requires the two unique constraints in 6.8 — applied the same day, so the safe upsert path is active. Also fixed the Reminders panel text (still said Fri 10:00 AM; now 9:00 AM per the 2026-09-23 change). Built in a separate worktree from `origin/main` so Daniel's unpushed local `feature/pto-calendar-invites` branch was left untouched. Verified with `CI=true react-scripts build` (clean); not yet exercised live against Supabase.
 
 - **PTO removed from the app (2026-10-16):** Daniel noted PTO is requested, approved and tracked in isolved, so the app's PTO features were double entry (and a test request he'd rejected was stuck at the top of his timesheet with no way to clear it). Removed: employee "📅 Request Time Off" button + `PTOModal`, the "My Time Off Requests" card, Manager Review's "Pending Time Off Requests" section (`handlePTO`), and Admin's "PTO History" tab (incl. the stale accrual summary). Kept: the `pto_requests` table and its data (5.7), and the Attendance tab. Going forward employees enter PTO hours on their timesheet against a PTO charge code — Daniel to get the code and add it in Admin → Projects, then assign it to each employee in Admin → Team; logging those hours also stops that day's reminder email. Daniel's unpushed local branch `feature/pto-calendar-invites` (calendar invites on PTO approval) is now moot and shouldn't be merged. Verified with `CI=true react-scripts build` (clean).
+
+- **Time off requests restored (2026-12-15):** The 2026-10-16 removal went too far — isolved owns PTO *balances*, but Daniel uses the request feature to know ahead of time when his team needs to be out. Restored: employee "📅 Request Time Off" button + `PTOModal`; "My Time Off Requests" card (now limited to requests ending today or later, which fixes the old stuck-rejected-request problem); Manager Review "Pending Time Off Requests" with Approve/Deny (`handlePTO`), plus a new "🗓 Upcoming Time Off" list of approved requests that haven't ended; Admin "📅 Time Off Requests" tab as a request log. Not restored: the PTO accrual summary (balances stay in isolved). Verified with `CI=true react-scripts build` (clean).
 
 - **Reminder times reset (2026-11-20):** The scheduled DST update for Nov 1 failed, so since the switch to CST reminders were arriving Mon–Thu ~12:12 PM and Fri ~8:39 AM. Per Daniel, retargeted to arrive Mon–Thu ~1:30 PM and Fri ~10:30 AM: crons now `50 18 * * 1-4` / `50 15 * * 5` (set ~40 min early for the observed delivery lag). Reminders panel text updated to match. Also noted: the repo now lives at `D:\Dev\timesheet-app` (was `D:\Projects\timesheet-app`). See 5.10.
 - **Reminders made daylight-saving-proof (2026-11-20):** Added `.github/workflows/daily-reminder.yml` as the primary reminder trigger — scheduled for both CST and CDT, self-selecting by Chicago's current offset — so reminders fire Mon–Thu ~1:15 PM / Fri ~10:15 AM Central year-round with no manual DST edits. `vercel.json` crons moved ~1 hour later (`30 20 * * 1-4`, `30 17 * * 5`) as a backup that dedups to a no-op when the primary already sent. Needs repo secret `CRON_SECRET` (Daniel adds once in GitHub → Settings → Secrets and variables → Actions). Endpoint code unchanged apart from its header comment. Selection logic verified by simulating CST and CDT dates. See 5.10.
