@@ -79,6 +79,13 @@ module.exports = async function handler(req, res) {
     }
   }
 
+  // Company holiday (Admin -> Holidays, added 2026-12-15): the office is closed, so nobody gets
+  // a reminder that day, paid or unpaid. A dry run still reports who would have been reminded.
+  const { data: holidayToday } = await supabase.from("company_holidays").select("name").eq("holiday_date", dateStr).maybeSingle();
+  if (holidayToday && !dryRun) {
+    return res.status(200).json({ skipped: "company holiday", holiday: holidayToday.name, dateStr });
+  }
+
   const weekStart = mondayOf(dateStr);
 
   const [{ data: profiles }, { data: timesheets }, { data: ptos }] = await Promise.all([
@@ -121,6 +128,7 @@ module.exports = async function handler(req, res) {
     return res.status(200).json({
       dryRun: true,
       dateStr, weekday, localTime: `${hour}:${String(minute).padStart(2, "0")}`,
+      companyHoliday: holidayToday?.name || null,
       wouldRemindCount: toRemind.length,
       wouldRemind: toRemind.map(e => ({ id: e.id, name: e.name, email: e.email })),
     });

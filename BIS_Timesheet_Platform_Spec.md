@@ -206,6 +206,8 @@ Each employee's `timesheet_file_location` (profiles column, admin-editable) is t
 
 A Vercel Cron job (`vercel.json` → `crons`) hits `/api/daily-reminder`, weekdays only, once per weekday group (see schedule below). The function has **no time-of-day gate** — it checks weekday (skip weekends) and whether a reminder already went out today (`reminder_last_sent_date` app_settings key, dedup), then sends immediately if not. This is intentional (2026-09-21, corrected same-day per Daniel): an earlier version gated on a target local time, which meant a stale (un-DST-adjusted) schedule could land *before* the target and be silently skipped with no retry that day. With exactly one cron fire per weekday group per day, there's no second entry to arbitrate between, so the gate served no purpose except creating that failure mode — removed. Now a stale schedule just sends an hour early or late, never silently fails.
 
+**Company holidays (2026-12-15):** after the send-window and dedup checks, the endpoint looks up today in `company_holidays` (5.13); if it's a holiday, a real run returns `skipped: "company holiday"` and emails nobody. A dry run still lists who would be reminded and adds `companyHoliday`.
+
 **Per-weekday targets (revised 2026-11-20):** reminders should *arrive* Mon–Thu ~1:30 PM and Friday ~10:30 AM America/Chicago. Observed delivery lag is ~40 min after the scheduled cron time (Nov 2026: `30 17` arrived 12:12 PM CST, `0 14` arrived 8:39 AM CST), so the crons are set ~40 min early. History: originally 1:30 PM all weekdays; 2026-09-21 Mon–Thu 12:30 / Fri 10:00; 2026-09-23 Fri 9:00; 2026-11-20 Mon–Thu 1:30 / Fri 10:30 arrival targets.
 
 **Schedulers (revised 2026-12-02):**
@@ -262,6 +264,32 @@ Created after the October 30, 2026 Supabase Data API grant change took effect fo
 | `created_at` | timestamptz | Default `now()` |
 
 Kept out of `profiles` on purpose: every logged-in user can currently read the whole `profiles` table (see 6.1 note), which would expose everyone's link.
+
+---
+
+### 5.13 Table: `company_holidays` (2026-12-15)
+
+One row per company holiday (the date it's observed), managed in Admin → Holidays (8.6). Everyone has the day off; whether it's paid depends on 5.14.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | uuid (PK) | `default gen_random_uuid()` |
+| `holiday_date` | date | Unique — one holiday per date |
+| `name` | text | e.g. "Independence Day (observed)" |
+| `invites_sent_at` | timestamptz | Set by `api/holiday-invites.js` after invites go out; null = not sent |
+| `created_at` | timestamptz | Default `now()` |
+
+Used by: the "🎉 Company Holiday" badge on the employee timesheet and the paid-holiday auto-fill (8.3), the daily reminder skip (5.10), and the holiday calendar invites (8.6).
+
+### 5.14 Table: `employee_pay_settings` (2026-12-15)
+
+| Column | Type | Notes |
+|---|---|---|
+| `user_id` | uuid (PK, FK) | References `profiles.id`, `on delete cascade` |
+| `paid_holidays` | boolean | Default `false`. Set in Admin → Team (**Paid holidays** checkbox) |
+| `updated_at` | timestamptz | Default `now()` |
+
+Kept out of `profiles` on purpose (every logged-in user can read all of `profiles`, see 6.1): only managers can read or change everyone's row; an employee can read only their own, which the timesheet needs to decide whether to auto-fill holiday hours. A missing row means unpaid.
 
 ---
 
@@ -373,6 +401,51 @@ create policy "Users manage their own calendar link" on public.calendar_feed_tok
   with check (user_id = auth.uid());
 ```
 
+### 6.10 `company_holidays` / `employee_pay_settings` (2026-12-15)
+
+| Table | Policy | Operation | Rule |
+|---|---|---|---|
+| `company_holidays` | Everyone can read company holidays | SELECT | any logged-in user |
+| `company_holidays` | Managers manage company holidays | ALL | caller has `is_manager` or `role='admin'` |
+| `employee_pay_settings` | Users read their own pay settings | SELECT | `user_id = auth.uid()` |
+| `employee_pay_settings` | Managers manage pay settings | ALL | caller has `is_manager` or `role='admin'` |
+
+Grants per 6.6. `api/holiday-invites.js` and `api/daily-reminder.js` read with the service role key.
+
+```sql
+create table public.company_holidays (
+  id uuid primary key default gen_random_uuid(),
+  holiday_date date not null unique,
+  name text not null,
+  invites_sent_at timestamptz,
+  created_at timestamptz not null default now()
+);
+alter table public.company_holidays enable row level security;
+grant select, insert, update, delete on public.company_holidays to authenticated;
+grant select, insert, update, delete on public.company_holidays to service_role;
+create policy "Everyone can read company holidays" on public.company_holidays
+  for select to authenticated using (true);
+create policy "Managers manage company holidays" on public.company_holidays
+  for all to authenticated
+  using (exists (select 1 from public.profiles p where p.id = auth.uid() and (p.is_manager or p.role = 'admin')))
+  with check (exists (select 1 from public.profiles p where p.id = auth.uid() and (p.is_manager or p.role = 'admin')));
+
+create table public.employee_pay_settings (
+  user_id uuid primary key references public.profiles(id) on delete cascade,
+  paid_holidays boolean not null default false,
+  updated_at timestamptz not null default now()
+);
+alter table public.employee_pay_settings enable row level security;
+grant select, insert, update, delete on public.employee_pay_settings to authenticated;
+grant select, insert, update, delete on public.employee_pay_settings to service_role;
+create policy "Users read their own pay settings" on public.employee_pay_settings
+  for select to authenticated using (user_id = auth.uid());
+create policy "Managers manage pay settings" on public.employee_pay_settings
+  for all to authenticated
+  using (exists (select 1 from public.profiles p where p.id = auth.uid() and (p.is_manager or p.role = 'admin')))
+  with check (exists (select 1 from public.profiles p where p.id = auth.uid() and (p.is_manager or p.role = 'admin')));
+```
+
 ---
 
 ## 7.0 Application Architecture
@@ -447,6 +520,7 @@ Props: `{ profile, projects, settings }`
 - `saving`, `savedMsg`, `submitted` — UI feedback states
 - `myPTO` — employee's PTO request history
 - `showPTO`, `showReminderPanel` — modal visibility flags
+- `holidays` — company holiday name (or null) for each day of the viewed week (5.13); shown as a "🎉 Company Holiday" badge on the day. `loadTimesheet()` also reads the employee's own `employee_pay_settings` row (5.14) and, if paid and the week isn't submitted, fills `HOLIDAY_HOURS` (8) REG on the Holiday code (`holidayProjectOf()`, see 8.6 Holidays Tab) for any holiday without Holiday hours, then queues an auto-save. Clearing the hours and reloading fills them again.
 - `viewWS` — currently viewed week start date (defaults to current week, `WS`)
 - `viewWeekKey` — `toDateStr(viewWS)` used as Supabase query parameter; `isCurrentWeek` — `viewWeekKey===WEEK_KEY`
 
@@ -555,7 +629,7 @@ Props: `{ employees, projects, settings }`
 
 Props: `{ employees, setEmployees, projects, setProjects, settings, setSettings, currentUser }`
 
-Five sub-tabs: **Team · Projects · Locations · Attendance · Settings** (PTO History removed 2026-10-16)
+Sub-tabs: **Team · Projects · Locations · Time Off Requests · Attendance · Holidays · Settings** (PTO History removed 2026-10-16; Time Off Requests restored 2026-12-15; Holidays added 2026-12-15)
 
 #### Team Tab
 - Lists all employees with role, emp_no, manager status
@@ -586,6 +660,13 @@ Five sub-tabs: **Team · Projects · Locations · Attendance · Settings** (PTO 
 - "Log New Incident" form: employee, date, type (Absence/Tardy), a "called/texted before shift" checkbox (unchecked = no-call), minutes late (Tardy only), optional note. No approval workflow — the manager entering it is the record.
 - Chronological incident log below the form (all-time, not range-filtered), each row removable (confirm-then-delete, same pattern as Team/Projects rows)
 - Admin-only, same tab bar as PTO History; no shortcut entry point was added to Manager Review — the Admin Console tab is the sole way to log an incident for now (deferred, see 16.3). Reporting is Admin Console-only too — no employee-facing "my attendance" view.
+
+#### Holidays Tab (added 2026-12-15) — `HolidaysTab`
+- Year view (‹ ›) of `company_holidays` (5.13): add (date observed + name), edit, remove.
+- **📧 Send Calendar Invites** sends every not-yet-sent holiday for that year; each row also has **Send / Resend**. The client calls `POST /api/holiday-invites { holidayId }` once per holiday (manager session required) and shows the results in the tab's status line.
+- `api/holiday-invites.js`: one all-day Outlook invite per employee with an email (`demo@beardint.com` excluded), Show As **Out of Office**, subject and title `BIS Holiday - <name>` (Outlook titles the event with the email subject). Everyone gets it, paid or unpaid. UID `holiday-<holidayId>-<profileId>@beardone`, `SEQUENCE` = send time, so a resend after an edit updates the event in place. Sends are spaced 600 ms apart (Resend's ~2/sec limit). Sets `invites_sent_at`.
+- Editing a holiday whose invites already went out offers to resend. Removing one sends `{ cancel: true }` first (METHOD:CANCEL, `STATUS:CANCELLED`, subject `Canceled: …`), which removes it from calendars; the row is only deleted if the cancellations went out.
+- **Holiday charge code** picker → `app_settings.holiday_project_id` (fallback: the project whose task # is `HOL`, i.e. 10-11-6035). Warns if a paid-holiday employee isn't assigned to that code. The Settings tab's Save skips this key so a stale copy can't overwrite it.
 
 #### Settings Tab
 - Company name, supervisor name, reminder time, reminder days
@@ -797,6 +878,8 @@ A shared demonstration account is maintained for upper management presentations 
 - **Time-off decision emails (2026-12-15):** approving or denying a request now emails the employee (`api/pto-decision-email.js`). Approved emails include their private calendar link; Deny takes an optional note. Tested against mock data (approved/denied content, pending 409, no-email skip, non-manager 403, no session 401); app build clean. See 8.4b.
 - **Calendar invites replace the subscription feed (2026-12-15):** Daniel didn't want a separate subscribed calendar; approved time off should land on each person's own Outlook calendar. Removed the **📆 Calendar Link** button, `CalendarFeedModal` and `api/pto-calendar.js`, and dropped the calendar link from the approval email. Approval emails now attach an all-day Out of Office invite for the employee, and the approving manager gets a separate all-day invite marked Free so it sits in the banner at the top of the week (see 8.4b). `calendar_feed_tokens` left in place, unused (5.12). Tested against mock data (both invites built and addressed correctly, deny has no invite, self-approval sends no manager copy, pending 409, no session 401, non-manager 403); app build clean. Live-tested 2026-12-15 (Daniel, self-approval): Outlook shows it as a meeting request with Accept/Decline and puts it on the correct day as an all-day Out of Office event.
 - **Approved time off on Outlook calendars (2026-12-15, superseded same day — see above):** new **📆 Calendar Link** button on the employee timesheet gives each user a private calendar-subscription link (`api/pto-calendar.js`, table `calendar_feed_tokens`). Employees see their own approved time off; managers see their own plus the team's. Replaces the moot `feature/pto-calendar-invites` branch idea with a subscribe-once feed. Requires the 6.9 SQL to be run in Supabase. Feed verified against mock data (manager vs employee scoping, pending excluded, bad and unknown tokens 404); app build clean (`CI=true react-scripts build`). See 5.12, 6.9, 8.4a.
+
+- **Company holidays (2026-12-15):** new Admin → **🎉 Holidays** tab (8.6) with a yearly holiday list (`company_holidays`, 5.13) and a **Paid holidays** checkbox per employee in Admin → Team (`employee_pay_settings`, 5.14 — manager-only, kept out of `profiles`). On a holiday: the employee timesheet shows a "🎉 Company Holiday: <name>" badge on that day; paid-holiday employees get 8 REG hrs auto-filled on the Holiday code (only while the week is editable, only if the day has no Holiday hours yet, saved by auto-save), so the export shows the 10-11-6035 / HOL row with 8 under that date and the Project Description left blank to match payroll's form; unpaid employees get no hours; nobody gets the daily reminder (`api/daily-reminder.js` returns `skipped: "company holiday"`, dry run reports `companyHoliday`). Outlook invites for all employees via `api/holiday-invites.js` (all-day, Out of Office, `BIS Holiday - <name>`; resend updates, remove cancels). Daniel chose auto-fill knowing each employee can tell their own paid status from it. Requires the 6.10 SQL. Tested against mock data (invites to everyone but demo, request/cancel content, `invites_sent_at` set on send only, 400/401/403/404, reminder holiday lookup); app build clean. The app keeps working if the SQL hasn't run yet (holiday queries just return nothing).
 
 ### 16.2 Known Outstanding
 - **Multi-employee CC path not live-tested end-to-end** — the single-employee CC send was verified live; the multi-employee case rests on the structural guarantee that the CC'd buffer is identical to the already-verified Storage-archive buffer, not a second live send to real employee addresses (deliberately avoided during testing). Worth a real check next time multiple employees' exports are run for real.
