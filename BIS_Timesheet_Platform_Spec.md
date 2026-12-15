@@ -253,7 +253,7 @@ Created after the October 30, 2026 Supabase Data API grant change took effect fo
 
 ### 5.12 Table: `calendar_feed_tokens`
 
-One private calendar-subscription token per user (added 2026-12-15). Served by `api/pto-calendar.js` (see 8.4a). A user's row is created the first time they open **📆 Calendar Link**; **Reset Link** deletes and recreates it, which revokes the old link.
+**Unused since 2026-12-15 (same day it was added).** Held one private calendar-subscription token per user for the subscription feed (`api/pto-calendar.js`), which was replaced by calendar invites on approval (see 8.4b). The table and its RLS/grants (6.9) were left in place; nothing in the app reads or writes it. Safe to drop later (`drop table public.calendar_feed_tokens;`).
 
 | Column | Type | Notes |
 |---|---|---|
@@ -481,7 +481,9 @@ Props: `{ profile, onClose, onSubmit }`
 
 ---
 
-### 8.4a `CalendarFeedModal` (📆 Calendar Link) + `api/pto-calendar.js`
+### 8.4a `CalendarFeedModal` (📆 Calendar Link) + `api/pto-calendar.js` (removed)
+
+**Removed 2026-12-15, the same day it shipped.** A subscription feed adds a *separate* calendar in Outlook; Daniel wants approved time off on each person's own calendar. Replaced by the calendar invites in 8.4b. The original design is kept below for reference.
 
 Props: `{ profile, onClose }`. Opened from the **📆 Calendar Link** button next to **📅 Request Time Off** on the employee timesheet.
 
@@ -497,7 +499,12 @@ Props: `{ profile, onClose }`. Opened from the **📆 Calendar Link** button nex
 
 - Manager Review → **Pending Time Off Requests**: **✓ Approve** saves the status, then emails the employee. **✕ Deny** first opens an optional note box (**Confirm Deny** / **Cancel**); the note is included in the email only (not stored).
 - `POST /api/pto-decision-email` `{ requestId, note? }` with the manager's session bearer token; requires `profiles.is_manager`. The email follows the request's saved status (`approved` / `rejected`); a still-`pending` request returns 409. Recipient email is looked up server-side from `profiles`.
-- Approved email: dates, hours, reminder to log hours against the PTO charge code, and the employee's private calendar link with Outlook subscribe steps (creates their `calendar_feed_tokens` row if missing). Denied email: dates and the optional note.
+- Approved email: dates, hours, reminder to log hours against the PTO charge code, and an attached Outlook calendar invite (`invite.ics`, `METHOD:REQUEST`, Resend attachment `content_type: text/calendar; charset=utf-8; method=REQUEST`). Denied email: dates and the optional note, no invite.
+- **Two invites per approval (revised 2026-12-15):**
+  - **Employee:** all-day event (`DTEND` = day after `end_date`), Show As **Out of Office** (`X-MICROSOFT-CDO-BUSYSTATUS:OOF`), titled `<Name> - OOO (m/d/yy - m/d/yy)`. Accepting puts it on their own calendar.
+  - **Approving manager:** separate email (`Team Time Off: <Name> - <dates>`) with its own all-day invite, same title, Show As **Free** (`TRANSP:TRANSPARENT`), no reminder. All-day + Free keeps it in the thin banner across the top of the week without blocking or crowding the day, matching how the team's OOO events have always looked on Daniel's calendar. Not sent when a manager approves their own request.
+  - UIDs `pto-<id>@beardone` (employee) and `pto-<id>-mgr@beardone` (manager) are fixed per request, and `SEQUENCE` is the send time, so a re-send updates the existing event instead of duplicating it. Organizer is the `REMINDER_FROM_EMAIL` address; attendees have `RSVP=FALSE` so accepting doesn't try to reply to the no-reply sender.
+  - Response: `{ ok, to, approved, manager: { ok, to, error? } | null }`; the Manager Review status bar reports both sends.
 - Sent through Resend with the existing `RESEND_API_KEY` / `REMINDER_FROM_EMAIL`. A failed email doesn't undo the decision; the result shows in a status bar above the requests list.
 
 ---
@@ -787,7 +794,8 @@ A shared demonstration account is maintained for upper management presentations 
 - **Reminder schedule fixed after GitHub delays (2026-12-02):** Daniel got the "haven't logged hours" email at 9:35 AM. Cause: the GitHub Actions schedule (2026-11-20) ran 6–20 hours late every day, and runs that slipped past midnight sent the next day's reminder at odd hours (2:56 AM Tue 12/1, 9:35 AM Wed 12/2). Fix: removed the GitHub schedule (kept as a manual test button), moved the Vercel crons back to primary at `50 18 * * 1-4` / `50 15 * * 5`, and added a Chicago-local send window to the endpoint so a late trigger can never email outside Mon–Thu 12:30–4 PM / Fri 9:30 AM–1 PM. DST-proof scheduler choice (Vercel Pro vs cron-job.org) still pending — see 5.10.
 - **cron-job.org chosen as the reminder scheduler (2026-12-02):** free, timezone-aware (America/Chicago), minute-accurate. Vercel crons moved to backup (`50 19 * * 1-4`, `50 16 * * 5`). Setup: Daniel creates the free account + API key; Claude Code rotates `CRON_SECRET` (Vercel + GitHub secret + redeploy) and creates the two jobs via the cron-job.org API with the new secret in the Authorization header. See 5.10.
 - **Time-off decision emails (2026-12-15):** approving or denying a request now emails the employee (`api/pto-decision-email.js`). Approved emails include their private calendar link; Deny takes an optional note. Tested against mock data (approved/denied content, pending 409, no-email skip, non-manager 403, no session 401); app build clean. See 8.4b.
-- **Approved time off on Outlook calendars (2026-12-15):** new **📆 Calendar Link** button on the employee timesheet gives each user a private calendar-subscription link (`api/pto-calendar.js`, table `calendar_feed_tokens`). Employees see their own approved time off; managers see their own plus the team's. Replaces the moot `feature/pto-calendar-invites` branch idea with a subscribe-once feed. Requires the 6.9 SQL to be run in Supabase. Feed verified against mock data (manager vs employee scoping, pending excluded, bad and unknown tokens 404); app build clean (`CI=true react-scripts build`). See 5.12, 6.9, 8.4a.
+- **Calendar invites replace the subscription feed (2026-12-15):** Daniel didn't want a separate subscribed calendar; approved time off should land on each person's own Outlook calendar. Removed the **📆 Calendar Link** button, `CalendarFeedModal` and `api/pto-calendar.js`, and dropped the calendar link from the approval email. Approval emails now attach an all-day Out of Office invite for the employee, and the approving manager gets a separate all-day invite marked Free so it sits in the banner at the top of the week (see 8.4b). `calendar_feed_tokens` left in place, unused (5.12). Tested against mock data (both invites built and addressed correctly, deny has no invite, self-approval sends no manager copy, pending 409, no session 401, non-manager 403); app build clean. Not yet live-tested: whether Outlook shows the Resend-sent invite with Accept buttons rather than as a plain attachment.
+- **Approved time off on Outlook calendars (2026-12-15, superseded same day — see above):** new **📆 Calendar Link** button on the employee timesheet gives each user a private calendar-subscription link (`api/pto-calendar.js`, table `calendar_feed_tokens`). Employees see their own approved time off; managers see their own plus the team's. Replaces the moot `feature/pto-calendar-invites` branch idea with a subscribe-once feed. Requires the 6.9 SQL to be run in Supabase. Feed verified against mock data (manager vs employee scoping, pending excluded, bad and unknown tokens 404); app build clean (`CI=true react-scripts build`). See 5.12, 6.9, 8.4a.
 
 ### 16.2 Known Outstanding
 - **Multi-employee CC path not live-tested end-to-end** — the single-employee CC send was verified live; the multi-employee case rests on the structural guarantee that the CC'd buffer is identical to the already-verified Storage-archive buffer, not a second live send to real employee addresses (deliberately avoided during testing). Worth a real check next time multiple employees' exports are run for real.
