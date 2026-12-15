@@ -14,6 +14,14 @@ const C = {
 const DAYS = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
 const DEFAULT_LOCATIONS = ["Office","Jobsite","Remote","Shop","Other"];
 const RECORDS_BUCKET = "timesheet-records";
+// Company holidays (added 2026-12-15): paid-holiday employees get this many REG hours on the
+// Holiday charge code automatically. The code is app_settings.holiday_project_id, or failing
+// that the project whose task # is "HOL" (10-11-6035).
+const HOLIDAY_HOURS = 8;
+function holidayProjectOf(projects,settings) {
+  return projects.find(p=>p.id===settings?.holiday_project_id)
+    ||projects.find(p=>String(p.task_num||"").trim().toUpperCase()==="HOL")||null;
+}
 function sanitizeFolder(folder) {
   let f=(folder||"").trim();
   f=f.replace(/\\/g,"/");            // backslashes -> forward slashes (Windows paths)
@@ -366,6 +374,7 @@ function EmployeeView({profile,projects,settings}) {
   const [rejectionNote,setRejectionNote]=useState("");
   const [showPTO,setShowPTO]=useState(false);
   const [myPTO,setMyPTO]=useState([]);
+  const [holidays,setHolidays]=useState(()=>DAYS.map(()=>null)); // holiday name per day of the viewed week
   const [showReminderPanel,setShowReminderPanel]=useState(false);
   const [extraReminder,setExtraReminder]=useState("");
   const [saving,setSaving]=useState(false);
@@ -392,21 +401,46 @@ function EmployeeView({profile,projects,settings}) {
 
   const loadTimesheet=async()=>{
     setLoading(true);
+    const weekDates=DAYS.map((_,i)=>{ const d=new Date(viewWS); d.setDate(d.getDate()+i); return toDateStr(d); });
+    // Company holidays this week + whether this employee gets paid holidays (spec 5.13/5.14)
+    const [{data:hols},{data:pay}]=await Promise.all([
+      supabase.from("company_holidays").select("holiday_date,name").gte("holiday_date",weekDates[0]).lte("holiday_date",weekDates[6]),
+      supabase.from("employee_pay_settings").select("paid_holidays").eq("user_id",profile.id).maybeSingle(),
+    ]);
+    const holByDate=Object.fromEntries((hols||[]).map(h=>[h.holiday_date,h.name]));
+    setHolidays(weekDates.map(ds=>holByDate[ds]||null));
     const {data:ts}=await supabase.from("timesheets").select("*").eq("employee_id",profile.id).eq("week_start",viewWeekKey).single();
+    let entries=[],reports=[],isSubmitted=false;
     if(ts){
       setTimesheetId(ts.id);
-      setSubmitted(ts.status==="submitted"||ts.status==="approved");
+      isSubmitted=ts.status==="submitted"||ts.status==="approved";
+      setSubmitted(isSubmitted);
       setRejectionNote(ts.status==="rejected"?(ts.rejection_note||""):"");
-      const {data:entries}=await supabase.from("timesheet_entries").select("*").eq("timesheet_id",ts.id);
-      const {data:reports}=await supabase.from("daily_reports").select("*").eq("timesheet_id",ts.id);
-      setDays(prev=>prev.map((d,i)=>{
-        const dayEntries={};
-        (entries||[]).filter(e=>e.day_name===d.name).forEach(e=>{ dayEntries[e.project_id]={reg:e.reg_hours||"",ot:e.ot_hours||"",dt:e.dt_hours||""}; });
-        const rep=(reports||[]).find(r=>r.day_name===d.name);
-        return{...d,entries:dayEntries,notes:rep?.notes||"",report:rep?.report_text||"",location:rep?.location||profile.default_location||""};
-      }));
+      entries=(await supabase.from("timesheet_entries").select("*").eq("timesheet_id",ts.id)).data||[];
+      reports=(await supabase.from("daily_reports").select("*").eq("timesheet_id",ts.id)).data||[];
     }
+    // Paid holidays: put HOLIDAY_HOURS on the Holiday charge code for each company holiday that
+    // has no Holiday hours yet (only while the week is still editable). Auto-save then stores it.
+    const holProj=holidayProjectOf(projects,settings);
+    const canFill=!!pay?.paid_holidays&&!isSubmitted&&holProj&&empProjects.some(p=>p.id===holProj.id);
+    let filled=false;
+    setDays(DAYS.map((n,i)=>({name:n,date:dateOfDay(viewWS,i),entries:{},notes:"",report:"",location:""})).map((d,i)=>{
+      const dayEntries={};
+      entries.filter(e=>e.day_name===d.name).forEach(e=>{ dayEntries[e.project_id]={reg:e.reg_hours||"",ot:e.ot_hours||"",dt:e.dt_hours||""}; });
+      if(canFill&&holByDate[weekDates[i]]&&!(parseFloat(dayEntries[holProj.id]?.reg)>0)){
+        dayEntries[holProj.id]={...(dayEntries[holProj.id]||{ot:"",dt:""}),reg:String(HOLIDAY_HOURS)};
+        filled=true;
+      }
+      if(!ts) return{...d,entries:dayEntries};
+      const rep=reports.find(r=>r.day_name===d.name);
+      return{...d,entries:dayEntries,notes:rep?.notes||"",report:rep?.report_text||"",location:rep?.location||profile.default_location||""};
+    }));
     setLoading(false);
+    if(filled){
+      dirtyRef.current=true; setSaveState("dirty");
+      clearTimeout(timerRef.current);
+      timerRef.current=setTimeout(()=>saveFnRef.current(false),1500);
+    }
   };
 
   // Upcoming/open requests only: past requests drop off once their end date passes,
@@ -640,6 +674,7 @@ function EmployeeView({profile,projects,settings}) {
                 <span style={{fontWeight:900,color:isToday?C.accent:C.text,fontSize:14}}>{day.name}</span>
                 <span style={{color:C.muted,fontSize:12}}>{day.date}</span>
                 {isToday&&<Badge color="accent">Today</Badge>}
+                {holidays[i]&&<Badge color="gold">🎉 Company Holiday: {holidays[i]}</Badge>}
               </div>
               <div style={{display:"flex",gap:12,fontSize:12,color:C.muted}}>
                 <span>REG <strong style={{color:C.text}}>{dReg.toFixed(1)}</strong></span>
@@ -1076,6 +1111,150 @@ function ManagerView({employees,projects,settings}) {
   );
 }
 
+// ── Company Holidays (Admin → Holidays, added 2026-12-15) ─────────────────────────
+// Yearly holiday list (company_holidays). Drives: the "Company Holiday" label on timesheets,
+// the paid-holiday auto-fill, skipping the daily reminder, and Outlook invites to everyone.
+function HolidaysTab({employees,projects,settings,setSettings,paySettings,flash}) {
+  const [year,setYear]=useState(new Date().getFullYear());
+  const [list,setList]=useState([]);
+  const [loading,setLoading]=useState(true);
+  const [newHol,setNewHol]=useState({holiday_date:"",name:""});
+  const [edit,setEdit]=useState(null);
+  const [busy,setBusy]=useState(false);
+  const [msg,setMsg]=useState("");
+
+  useEffect(()=>{ load(); },[year]);
+  const load=async()=>{
+    setLoading(true);
+    const {data,error}=await supabase.from("company_holidays").select("*").gte("holiday_date",`${year}-01-01`).lte("holiday_date",`${year}-12-31`).order("holiday_date");
+    if(error) setMsg("⚠ Could not load holidays: "+error.message);
+    setList(data||[]); setLoading(false);
+  };
+
+  const holProj=holidayProjectOf(projects,settings);
+  const paidMissingCode=employees.filter(e=>paySettings[e.id]?.paid_holidays&&!(holProj&&holProj.employee_projects?.some(ep=>ep.employee_id===e.id)));
+  const fmtHol=ds=>new Date(`${ds}T12:00:00`).toLocaleDateString("en-US",{weekday:"short",month:"short",day:"numeric",year:"numeric"});
+
+  const setHolidayCode=async id=>{
+    const {error}=await supabase.from("app_settings").upsert({key:"holiday_project_id",value:id},{onConflict:"key"});
+    if(error){flash("Save error: "+error.message);return;}
+    setSettings(p=>({...p,holiday_project_id:id})); flash("Holiday charge code saved!");
+  };
+
+  const callInvites=async(hol,cancel=false)=>{
+    const{data:{session}}=await supabase.auth.getSession();
+    const r=await fetch("/api/holiday-invites",{method:"POST",headers:{Authorization:`Bearer ${session?.access_token}`,"Content-Type":"application/json"},body:JSON.stringify({holidayId:hol.id,cancel})});
+    const out=await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(out.error||`HTTP ${r.status}`);
+    return out;
+  };
+
+  const sendInvites=async hols=>{
+    setBusy(true);
+    const lines=[];
+    for(const h of hols){
+      setMsg(`Sending invites for ${h.name}…`);
+      try{
+        const out=await callInvites(h);
+        const failed=(out.results||[]).filter(x=>!x.ok);
+        lines.push(`${h.name}: sent to ${out.sent} of ${out.total}${failed.length?` (failed: ${failed.map(f=>f.to).join(", ")})`:""}`);
+      }catch(e){ lines.push(`${h.name}: failed (${e.message})`); }
+    }
+    setMsg(lines.join(" · ")); setBusy(false); load();
+  };
+
+  const addHoliday=async()=>{
+    if(!newHol.holiday_date||!newHol.name.trim()) return;
+    const {error}=await supabase.from("company_holidays").insert({holiday_date:newHol.holiday_date,name:newHol.name.trim()});
+    if(error){setMsg("⚠ "+(error.code==="23505"?"There's already a holiday on that date.":error.message));return;}
+    const y=parseInt(newHol.holiday_date.slice(0,4),10);
+    setNewHol({holiday_date:"",name:""}); setMsg("");
+    if(y!==year) setYear(y); else load();
+  };
+
+  const saveEdit=async()=>{
+    const {id,holiday_date,name,invites_sent_at}=edit;
+    if(!holiday_date||!name.trim()) return;
+    const {error}=await supabase.from("company_holidays").update({holiday_date,name:name.trim()}).eq("id",id);
+    if(error){setMsg("⚠ "+(error.code==="23505"?"There's already a holiday on that date.":error.message));return;}
+    setEdit(null);
+    if(invites_sent_at&&window.confirm("Invites already went out for this holiday. Send updated invites now? (Accepted events update in place.)")){
+      await sendInvites([{id,name:name.trim()}]);
+    } else load();
+  };
+
+  const removeHoliday=async h=>{
+    if(h.invites_sent_at){
+      if(!window.confirm(`Remove ${h.name}? Invites already went out, so everyone will get a cancellation that removes it from their calendar.`)) return;
+      setBusy(true); setMsg(`Sending cancellations for ${h.name}…`);
+      try{ await callInvites(h,true); }
+      catch(e){ setBusy(false); setMsg(`⚠ Cancellations failed (${e.message}). Holiday not removed.`); return; }
+      setBusy(false);
+    } else if(!window.confirm(`Remove ${h.name}?`)) return;
+    const {error}=await supabase.from("company_holidays").delete().eq("id",h.id);
+    if(error){setMsg("⚠ "+error.message);return;}
+    setMsg(`${h.name} removed.`); load();
+  };
+
+  const unsent=list.filter(h=>!h.invites_sent_at);
+  const label={color:C.muted,fontSize:11,fontWeight:700,display:"block",marginBottom:5};
+  return(
+    <div>
+      <Card solid style={{padding:18,marginBottom:16}}>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:10,marginBottom:14}}>
+          <div style={{display:"flex",alignItems:"center",gap:8}}>
+            <button onClick={()=>setYear(y=>y-1)} style={{background:"none",border:`1px solid ${C.border}`,borderRadius:6,color:C.muted,cursor:"pointer",padding:"2px 10px",fontSize:14}}>‹</button>
+            <span style={{color:C.text,fontWeight:900,fontSize:18}}>{year} Company Holidays</span>
+            <button onClick={()=>setYear(y=>y+1)} style={{background:"none",border:`1px solid ${C.border}`,borderRadius:6,color:C.muted,cursor:"pointer",padding:"2px 10px",fontSize:14}}>›</button>
+          </div>
+          <Btn small onClick={()=>sendInvites(unsent)} disabled={busy||!unsent.length}>📧 Send Calendar Invites{unsent.length?` (${unsent.length} unsent)`:""}</Btn>
+        </div>
+        <p style={{color:C.muted,fontSize:12,margin:"0 0 14px",lineHeight:1.5}}>
+          Everyone gets each holiday as an all-day Out of Office invite, and nobody gets the daily reminder that day.
+          Employees marked <b>Paid holidays</b> (Admin → Team) also get {HOLIDAY_HOURS} hrs filled in on the Holiday code.
+        </p>
+        {msg&&<div style={{marginBottom:14,padding:"10px 14px",borderRadius:8,fontSize:13,background:msg.startsWith("⚠")||msg.includes("failed")?C.redDim:C.greenDim,color:msg.startsWith("⚠")||msg.includes("failed")?C.red:C.green}}>{msg}</div>}
+        {loading?<div style={{color:C.muted,fontSize:13}}>Loading…</div>:!list.length?<div style={{color:C.muted,fontSize:13,marginBottom:8}}>No holidays entered for {year} yet.</div>:list.map(h=>(
+          edit?.id===h.id?(
+            <div key={h.id} style={{display:"grid",gridTemplateColumns:"160px 1fr auto",gap:8,alignItems:"center",padding:"8px 0",borderBottom:`1px solid ${C.border}`}}>
+              <Input type="date" value={edit.holiday_date} onChange={v=>setEdit(p=>({...p,holiday_date:v}))}/>
+              <Input value={edit.name} onChange={v=>setEdit(p=>({...p,name:v}))}/>
+              <div style={{display:"flex",gap:6}}><Btn variant="green" small onClick={saveEdit} disabled={busy}>Save</Btn><Btn variant="ghost" small onClick={()=>setEdit(null)}>Cancel</Btn></div>
+            </div>
+          ):(
+            <div key={h.id} style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,flexWrap:"wrap",padding:"10px 0",borderBottom:`1px solid ${C.border}`,fontSize:13}}>
+              <div>
+                <span style={{color:C.gold,fontWeight:700,display:"inline-block",minWidth:130}}>{fmtHol(h.holiday_date)}</span>
+                <span style={{color:C.text,fontWeight:700}}>{h.name}</span>
+              </div>
+              <div style={{display:"flex",alignItems:"center",gap:6}}>
+                {h.invites_sent_at?<Badge color="green">✓ Invites sent {new Date(h.invites_sent_at).toLocaleDateString("en-US",{month:"numeric",day:"numeric"})}</Badge>:<Badge color="amber">Not sent</Badge>}
+                <Btn variant="ghost" small onClick={()=>sendInvites([h])} disabled={busy}>{h.invites_sent_at?"Resend":"Send"}</Btn>
+                <Btn variant="ghost" small onClick={()=>setEdit({...h})} disabled={busy}>✏</Btn>
+                <Btn variant="danger" small onClick={()=>removeHoliday(h)} disabled={busy}>Remove</Btn>
+              </div>
+            </div>
+          )
+        ))}
+        <div style={{display:"grid",gridTemplateColumns:"160px 1fr auto",gap:8,alignItems:"end",marginTop:14}}>
+          <div><label style={label}>DATE OBSERVED</label><Input type="date" value={newHol.holiday_date} onChange={v=>setNewHol(p=>({...p,holiday_date:v}))}/></div>
+          <div><label style={label}>HOLIDAY</label><Input value={newHol.name} onChange={v=>setNewHol(p=>({...p,name:v}))} placeholder="e.g. Independence Day (observed)"/></div>
+          <Btn small onClick={addHoliday} disabled={!newHol.holiday_date||!newHol.name.trim()}>+ Add</Btn>
+        </div>
+      </Card>
+      <Card solid style={{padding:18}}>
+        <label style={label}>HOLIDAY CHARGE CODE</label>
+        <Select value={holProj?.id||""} onChange={setHolidayCode} style={{width:"100%"}}>
+          <option value="">— Select the Holiday project —</option>
+          {projects.map(p=><option key={p.id} value={p.id}>{p.project_num} · {p.task_num} · {p.project_name||""}</option>)}
+        </Select>
+        <p style={{color:C.muted,fontSize:11,marginTop:6}}>Paid-holiday hours go on this code ({HOLIDAY_HOURS} hrs REG per holiday).</p>
+        {paidMissingCode.length>0&&<p style={{color:C.amber,fontSize:12,marginTop:8}}>⚠ Not assigned to the Holiday code, so their holiday hours can't fill in: {paidMissingCode.map(e=>e.name).join(", ")}. Assign it in Admin → Team.</p>}
+      </Card>
+    </div>
+  );
+}
+
 // ── Admin Console ─────────────────────────────────────────────────────────────
 function AdminConsole({employees,setEmployees,projects,setProjects,settings,setSettings,currentUser}) {
   const [tab,setTab]=useState("team");
@@ -1095,8 +1274,16 @@ function AdminConsole({employees,setEmployees,projects,setProjects,settings,setS
   const [reportFrom,setReportFrom]=useState(toDateStr(new Date(Date.now()-90*86400000)));
   const [reportTo,setReportTo]=useState(toDateStr(new Date()));
   const [reportEmp,setReportEmp]=useState("");
+  const [paySettings,setPaySettings]=useState({}); // user_id -> {paid_holidays} (manager-only table, spec 5.14)
 
+  useEffect(()=>{ loadPaySettings(); },[]);
   useEffect(()=>{ if(tab==="pto") loadPTO(); },[tab]);
+
+  const loadPaySettings=async()=>{
+    const {data,error}=await supabase.from("employee_pay_settings").select("user_id,paid_holidays");
+    if(error){flash("Pay settings load error: "+error.message);return;}
+    setPaySettings(Object.fromEntries((data||[]).map(r=>[r.user_id,r])));
+  };
   useEffect(()=>{ if(tab==="attendance") loadAttendance(); },[tab]);
 
   const loadPTO=async()=>{
@@ -1186,7 +1373,14 @@ function AdminConsole({employees,setEmployees,projects,setProjects,settings,setS
       timesheet_file_location:editEmp.timesheet_file_location||null
     }).eq("id",editEmp.id);
     if(error){flash("Save error: "+error.message);return;}
-    setEmployees(p=>p.map(e=>e.id===editEmp.id?{...e,...editEmp}:e));
+    const paid=!!editEmp.paid_holidays;
+    if(paid!==!!paySettings[editEmp.id]?.paid_holidays){
+      const {error:payErr}=await supabase.from("employee_pay_settings").upsert({user_id:editEmp.id,paid_holidays:paid,updated_at:new Date().toISOString()},{onConflict:"user_id"});
+      if(payErr){flash("Paid holidays not saved: "+payErr.message);return;}
+      setPaySettings(p=>({...p,[editEmp.id]:{user_id:editEmp.id,paid_holidays:paid}}));
+    }
+    const {paid_holidays:_ph,...empFields}=editEmp;
+    setEmployees(p=>p.map(e=>e.id===editEmp.id?{...e,...empFields}:e));
     setEditEmp(null); flash("Employee updated!");
   };
 
@@ -1221,11 +1415,12 @@ function AdminConsole({employees,setEmployees,projects,setProjects,settings,setS
   };
 
   const saveSettings=async()=>{
-    const pairs=Object.entries(settingsForm).filter(([k])=>k!=="locations");
+    // holiday_project_id is saved by the Holidays tab; skip it here so a stale copy can't overwrite it
+    const pairs=Object.entries(settingsForm).filter(([k])=>k!=="locations"&&k!=="holiday_project_id");
     for(const [key,value] of pairs){
       await supabase.from("app_settings").upsert({key,value:String(value)},{onConflict:"key"});
     }
-    setSettings(settingsForm); flash("Settings saved!");
+    setSettings(p=>({...settingsForm,holiday_project_id:p.holiday_project_id})); flash("Settings saved!");
   };
 
   const addLocation=()=>{
@@ -1236,7 +1431,7 @@ function AdminConsole({employees,setEmployees,projects,setProjects,settings,setS
   };
   const removeLocation=loc=>setSettingsForm(p=>({...p,locations:(p.locations||[]).filter(l=>l!==loc)}));
 
-  const tabs=[{id:"team",label:"👥 Team"},{id:"projects",label:"📋 Projects"},{id:"locations",label:"📍 Locations"},{id:"pto",label:"📅 Time Off Requests"},{id:"attendance",label:"🚫 Attendance"},{id:"settings",label:"⚙ Settings"}];
+  const tabs=[{id:"team",label:"👥 Team"},{id:"projects",label:"📋 Projects"},{id:"locations",label:"📍 Locations"},{id:"pto",label:"📅 Time Off Requests"},{id:"attendance",label:"🚫 Attendance"},{id:"holidays",label:"🎉 Holidays"},{id:"settings",label:"⚙ Settings"}];
 
   return(
     <>
@@ -1264,6 +1459,8 @@ function AdminConsole({employees,setEmployees,projects,setProjects,settings,setS
           <button key={t.id} onClick={()=>setTab(t.id)} style={{background:"none",border:"none",borderBottom:`3px solid ${tab===t.id?C.accent:"transparent"}`,color:tab===t.id?C.accent:C.muted,cursor:"pointer",fontFamily:"inherit",fontWeight:700,fontSize:13,padding:"12px 16px",transition:"color .15s"}}>{t.label}</button>
         ))}
       </div>
+
+      {tab==="holidays"&&<HolidaysTab employees={employees} projects={projects} settings={settings} setSettings={setSettings} paySettings={paySettings} flash={flash}/>}
 
       {/* TEAM */}
       {tab==="team"&&(
@@ -1315,6 +1512,10 @@ function AdminConsole({employees,setEmployees,projects,setProjects,settings,setS
                     <input type="checkbox" checked={!!editEmp.is_manager} onChange={e=>setEditEmp(p=>({...p,is_manager:e.target.checked}))} style={{width:16,height:16}}/>
                     Manager access (can see all timesheets & approve)
                   </label>
+                  <label style={{display:"flex",alignItems:"center",gap:8,color:C.muted,fontSize:13,cursor:"pointer",marginBottom:12}}>
+                    <input type="checkbox" checked={!!editEmp.paid_holidays} onChange={e=>setEditEmp(p=>({...p,paid_holidays:e.target.checked}))} style={{width:16,height:16}}/>
+                    Paid holidays (auto-fills {HOLIDAY_HOURS} hrs on the Holiday code for each company holiday)
+                  </label>
                   <div style={{display:"flex",gap:10}}><Btn variant="green" small onClick={saveEmpEdit}>Save</Btn><Btn variant="ghost" small onClick={()=>setEditEmp(null)}>Cancel</Btn></div>
                 </div>
               ):(
@@ -1323,10 +1524,10 @@ function AdminConsole({employees,setEmployees,projects,setProjects,settings,setS
                     <div style={{width:38,height:38,background:C.accentDim,borderRadius:10,display:"flex",alignItems:"center",justifyContent:"center",fontWeight:900,color:C.accent,fontSize:13}}>{(emp.name||"?").split(" ").map(x=>x[0]).join("").slice(0,2)}</div>
                     <div>
                       <div style={{fontWeight:800,color:C.text,fontSize:14}}>{emp.name}</div>
-                      <div style={{color:C.muted,fontSize:12}}>{emp.role} · <span style={{color:emp.emp_no?C.gold:C.amber}}>{emp.emp_no||"No Emp# yet"}</span>{emp.is_manager&&<span style={{color:C.purple,marginLeft:8,fontSize:11}}>● Manager</span>}</div>
+                      <div style={{color:C.muted,fontSize:12}}>{emp.role} · <span style={{color:emp.emp_no?C.gold:C.amber}}>{emp.emp_no||"No Emp# yet"}</span>{emp.is_manager&&<span style={{color:C.purple,marginLeft:8,fontSize:11}}>● Manager</span>}{paySettings[emp.id]?.paid_holidays&&<span style={{color:C.green,marginLeft:8,fontSize:11}}>● Paid holidays</span>}</div>
                     </div>
                   </div>
-                  <div style={{display:"flex",gap:8}}><Btn variant="ghost" small onClick={()=>setEditEmp({...emp})}>✏ Edit</Btn><Btn variant="danger" small onClick={()=>removeEmployee(emp.id)}>Remove</Btn></div>
+                  <div style={{display:"flex",gap:8}}><Btn variant="ghost" small onClick={()=>setEditEmp({...emp,paid_holidays:!!paySettings[emp.id]?.paid_holidays})}>✏ Edit</Btn><Btn variant="danger" small onClick={()=>removeEmployee(emp.id)}>Remove</Btn></div>
                 </div>
               )}
             </Card>
