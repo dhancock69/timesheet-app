@@ -853,7 +853,10 @@ function ManagerView({employees,projects,settings}) {
       buildTimesheetSheet(combinedWb,(emp.emp_no||emp.name||"Employee").substring(0,31),{emp,projects,entries,weekEndDate:weekEnd,supervisorName,DAYS});
     });
     const combinedBuf=await combinedWb.xlsx.writeBuffer();
-    downloadWorkbook(combinedBuf,`BIS_VDC_Timesheets_${weekEndKey}.xlsx`);
+    // Browser downloads are optional (Admin → Settings, off by default since 2026-12-18): the files
+    // are emailed and archived anyway, and Daniel's Power Automate flow files the emailed copies.
+    const downloadOnExport=settings?.download_on_export==="true";
+    if(downloadOnExport) downloadWorkbook(combinedBuf,`BIS_VDC_Timesheets_${weekEndKey}.xlsx`);
 
     // Daily reports workbook — single tab, all employees (downloaded)
     const reportsWb=new ExcelJS.Workbook();
@@ -870,7 +873,7 @@ function ManagerView({employees,projects,settings}) {
       });
     });
     const reportsBuf=await reportsWb.xlsx.writeBuffer();
-    downloadWorkbook(reportsBuf,`BIS_VDC_DailyReports_${weekEndKey}.xlsx`);
+    if(downloadOnExport) downloadWorkbook(reportsBuf,`BIS_VDC_DailyReports_${weekEndKey}.xlsx`);
 
     // Archive record copies to Supabase Storage, and keep a base64 copy of each for emailing the employee
     setStatus("Archiving record copies…");
@@ -1100,7 +1103,7 @@ function ManagerView({employees,projects,settings}) {
       {submitted.length>0&&(
         <Card solid style={{padding:24}}>
           <h3 style={{margin:"0 0 8px",color:C.text,fontSize:16,fontWeight:900}}>Export & Send</h3>
-          <p style={{color:C.muted,fontSize:12,marginBottom:16}}>Downloads BIS_VDC_Timesheets and BIS_VDC_DailyReports for this week, archives a record copy per employee (plus one daily report copy) to Storage, <b>and emails</b> the timesheets workbook to Payroll Email and the daily report workbook to Manager Email (Admin → Settings) — each employee is also CC'd their own single-tab copy.</p>
+          <p style={{color:C.muted,fontSize:12,marginBottom:16}}>{settings?.download_on_export==="true"?"Downloads BIS_VDC_Timesheets and BIS_VDC_DailyReports for this week, archives":"Builds BIS_VDC_Timesheets and BIS_VDC_DailyReports for this week (no browser download — turn that on in Admin → Settings), archives"} a record copy per employee (plus one daily report copy) to Storage, <b>and emails</b> the timesheets workbook to Payroll Email and the daily report workbook to Manager Email (Admin → Settings) — each employee is also CC'd their own single-tab copy.</p>
           <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>
             <Btn variant="primary" onClick={exportTimesheets}>↓ Export & Email Timesheets</Btn>
           </div>
@@ -1810,6 +1813,10 @@ function AdminConsole({employees,setEmployees,projects,setProjects,settings,setS
               <div><label style={{color:C.muted,fontSize:11,fontWeight:700,display:"block",marginBottom:5}}>SUPERVISOR NAME</label><Input value={settingsForm.supervisor||""} onChange={v=>setSettingsForm(p=>({...p,supervisor:v}))}/></div>
               <div><label style={{color:C.muted,fontSize:11,fontWeight:700,display:"block",marginBottom:5}}>MANAGER EMAIL</label><Input value={settingsForm.manager_email||""} onChange={v=>setSettingsForm(p=>({...p,manager_email:v}))}/></div>
               <div><label style={{color:C.muted,fontSize:11,fontWeight:700,display:"block",marginBottom:5}}>PAYROLL EMAIL</label><Input value={settingsForm.payroll_email||""} onChange={v=>setSettingsForm(p=>({...p,payroll_email:v}))}/></div>
+              <label style={{display:"flex",alignItems:"center",gap:8,color:C.muted,fontSize:13,cursor:"pointer"}}>
+                <input type="checkbox" checked={settingsForm.download_on_export==="true"} onChange={e=>setSettingsForm(p=>({...p,download_on_export:e.target.checked?"true":"false"}))} style={{width:16,height:16}}/>
+                Also download the Timesheets and Daily Reports workbooks to this computer on Export (they're always emailed and archived)
+              </label>
               <div>
                 <label style={{color:C.muted,fontSize:11,fontWeight:700,display:"block",marginBottom:5}}>DAILY REPORT FILE LOCATION</label>
                 <Input value={settingsForm.daily_report_file_location||""} onChange={v=>setSettingsForm(p=>({...p,daily_report_file_location:v}))} placeholder="e.g. VDC/DailyReports"/>
