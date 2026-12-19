@@ -64,7 +64,7 @@ module.exports = async function handler(req, res) {
   const sendEmployeeCopies = async () => {
     if (!Array.isArray(employeeTimesheets) || !employeeTimesheets.length) return [];
     const ids = [...new Set(employeeTimesheets.map(e => e.employeeId).filter(Boolean))];
-    const { data: emps } = await supabase.from("profiles").select("id,email").in("id", ids);
+    const { data: emps } = await supabase.from("profiles").select("id,email,emp_no").in("id", ids);
     const empById = new Map((emps || []).map(e => [e.id, e]));
     return Promise.all(employeeTimesheets.map(async ({ employeeId, base64 }) => {
       const emp = empById.get(employeeId);
@@ -73,7 +73,9 @@ module.exports = async function handler(req, res) {
         to: [emp.email],
         subject: `Your BeardONE Timesheet — Week Ending ${weekEndKey}`,
         text: `Attached: your submitted timesheet for the week ending ${weekEndKey}.`,
-        filename: `BIS_VDC_Timesheet_${weekEndKey}.xlsx`,
+        // Same name as the Storage archive copy (BIS_VDC_Timesheet_<emp_no>_<weekEnd>.xlsx), so filing
+        // rules can tell whose timesheet it is (fixed 2026-12-19; was BIS_VDC_Timesheet_<weekEnd>.xlsx).
+        filename: `BIS_VDC_Timesheet_${emp.emp_no || emp.id}_${weekEndKey}.xlsx`,
         content: base64,
       });
       return { employeeId, email: emp.email, ...result };
