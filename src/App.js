@@ -431,9 +431,16 @@ function EmployeeView({profile,projects,settings}) {
         dayEntries[holProj.id]={...(dayEntries[holProj.id]||{ot:"",dt:""}),reg:String(HOLIDAY_HOURS)};
         filled=true;
       }
-      if(!ts) return{...d,entries:dayEntries};
-      const rep=reports.find(r=>r.day_name===d.name);
-      return{...d,entries:dayEntries,notes:rep?.notes||"",report:rep?.report_text||"",location:rep?.location||profile.default_location||""};
+      const rep=ts?reports.find(r=>r.day_name===d.name):null;
+      const base=ts?{notes:rep?.notes||"",report:rep?.report_text||"",location:rep?.location||profile.default_location||""}:{};
+      // Company holiday, everyone (paid or not): if the day's daily report is still empty, fill it with
+      // "Company Holiday – <name>" and clear the location. Never overwrites text someone typed (2026-12-21).
+      const holName=holByDate[weekDates[i]];
+      if(holName&&!isSubmitted&&!String(rep?.report_text||"").trim()){
+        base.report=`Company Holiday – ${holName}`; base.location=""; base.notes=base.notes||"";
+        filled=true;
+      }
+      return{...d,entries:dayEntries,...base};
     }));
     setLoading(false);
     if(filled){
@@ -1214,7 +1221,7 @@ function HolidaysTab({employees,projects,settings,setSettings,paySettings,flash}
         </div>
         <p style={{color:C.muted,fontSize:12,margin:"0 0 14px",lineHeight:1.5}}>
           Everyone gets each holiday as an all-day Out of Office invite, and nobody gets the daily reminder that day.
-          Employees marked <b>Paid holidays</b> (Admin → Team) also get {HOLIDAY_HOURS} hrs filled in on the Holiday code.
+          Employees marked <b>Paid holidays</b> (Admin → Team) also get {HOLIDAY_HOURS} hrs filled in on the Holiday code. Everyone's empty daily report for the day is filled with "Company Holiday – &lt;name&gt;".
         </p>
         {msg&&<div style={{marginBottom:14,padding:"10px 14px",borderRadius:8,fontSize:13,background:msg.startsWith("⚠")||msg.includes("failed")?C.redDim:C.greenDim,color:msg.startsWith("⚠")||msg.includes("failed")?C.red:C.green}}>{msg}</div>}
         {loading?<div style={{color:C.muted,fontSize:13}}>Loading…</div>:!list.length?<div style={{color:C.muted,fontSize:13,marginBottom:8}}>No holidays entered for {year} yet.</div>:list.map(h=>(
